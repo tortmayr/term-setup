@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 WORKTREE_SIGNAL_FILE="${WORKTREE_SIGNAL_FILE:-/tmp/worktree_cd_signal.$$}"
-trap 'rm -f "$WORKTREE_SIGNAL_FILE"' EXIT
 
 # Output a cd target: result file in popup mode, stdout for wt() wrapper
 __output_cd() {
@@ -456,6 +455,7 @@ interactive_main() {
   escaped_script="$(printf '%q' "$SCRIPT_PATH")"
 
   export WORKTREE_SIGNAL_FILE
+  trap 'rm -f "$WORKTREE_SIGNAL_FILE"' EXIT
 
   local selected
   selected="$(list_rows | fzf \
