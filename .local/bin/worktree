@@ -1,0 +1,532 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+WORKTREE_SIGNAL_FILE="${WORKTREE_SIGNAL_FILE:-/tmp/worktree_cd_signal.$$}"
+trap 'rm -f "$WORKTREE_SIGNAL_FILE"' EXIT
+
+# Output a cd target: result file in popup mode, stdout for wt() wrapper
+__output_cd() {
+  local target="$1"
+  if [[ -n "${WORKTREE_POPUP_RESULT:-}" ]]; then
+    echo "$target" > "$WORKTREE_POPUP_RESULT"
+  else
+    echo "$target"
+  fi
+}
+
+__get_git_root() {
+  local git_common_dir abs_git_dir
+  git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
+  abs_git_dir=$(cd "$git_common_dir" 2>/dev/null && pwd) || return 1
+  dirname "$abs_git_dir"
+}
+
+__get_worktrees_dir() {
+  local git_root="$1"
+  local repo_name
+  repo_name=$(basename "$git_root")
+  local worktrees_dir
+  worktrees_dir="$(dirname "$git_root")/${repo_name}-wt"
+  echo "$worktrees_dir"
+}
+
+__ensure_worktrees_dir() {
+  local worktrees_dir
+  worktrees_dir=$(__get_worktrees_dir "$1")
+  [[ -d "$worktrees_dir" ]] || mkdir -p "$worktrees_dir"
+  echo "$worktrees_dir"
+}
+
+__sanitize_branch_name() {
+  local name="${1#origin/}"
+  printf '%s' "${name//\//-}"
+}
+
+list_worktrees() {
+  local git_root="$1"
+  git -C "$git_root" worktree list --porcelain | awk '
+    /^worktree / { path = substr($0, 10) }
+    /^HEAD / { commit = substr($0, 6, 7) }
+    /^branch / { branch = substr($0, 8); gsub("refs/heads/", "", branch) }
+    /^$/ { if (path != "") print path "|" branch "|" commit; path=""; branch=""; commit="" }
+    END { if (path != "") print path "|" branch "|" commit }
+  '
+}
+
+format_row() {
+  local path="$1" branch="$2" commit="$3" marker="$4"
+  local label
+  label="$(printf '%s %-22s %s' "$marker" "$branch" "$commit")"
+  printf '%s\t%s\t%s\n' "$path" "$branch" "$label"
+}
+
+list_rows() {
+  local git_root
+  git_root=$(__get_git_root) || { echo "Error: Not in a git repository" >&2; return 1; }
+
+  local current_path="$PWD"
+  local current_wt_path=""
+  local worktree_data
+  worktree_data=$(list_worktrees "$git_root")
+
+  # Find current worktree via longest matching path prefix
+  while IFS='|' read -r path branch commit; do
+    [[ -n "${path:-}" ]] || continue
+    if [[ ( "$current_path" == "$path" || "$current_path" == "$path/"* ) && ${#path} -gt ${#current_wt_path} ]]; then
+      current_wt_path="$path"
+    fi
+  done <<< "$worktree_data"
+
+  # Current worktree first (pre-selected with fzf --layout=reverse)
+  while IFS='|' read -r path branch commit; do
+    [[ -n "${path:-}" ]] || continue
+    [[ "$path" == "$current_wt_path" ]] && format_row "$path" "$branch" "$commit" "*"
+  done <<< "$worktree_data"
+
+  # Remaining worktrees
+  while IFS='|' read -r path branch commit; do
+    [[ -n "${path:-}" ]] || continue
+    [[ "$path" != "$current_wt_path" ]] && format_row "$path" "$branch" "$commit" " "
+  done <<< "$worktree_data"
+}
+
+__preview() {
+  local path="$1"
+  if [[ ! -d "$path" ]]; then
+    echo "Path not found: $path"
+    return
+  fi
+
+  local branch remote_name merge_ref remote last_commit
+  branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+
+  remote_name=$(git -C "$path" config --get "branch.$branch.remote" 2>/dev/null || true)
+  merge_ref=$(git -C "$path" config --get "branch.$branch.merge" 2>/dev/null || true)
+  merge_ref="${merge_ref#refs/heads/}"
+
+  if [[ -n "$remote_name" && -n "$merge_ref" ]]; then
+    remote="$remote_name/$merge_ref"
+  else
+    remote="none"
+  fi
+
+  local yellow=$'\033[33m' green=$'\033[32m' reset=$'\033[0m'
+
+  last_commit=$(git -C "$path" log -1 --format="${green}%h${reset} %s (%cr)" 2>/dev/null || echo "no commits")
+
+  echo "${yellow}Branch:${reset}  $branch"
+  echo "${yellow}Remote:${reset}  $remote"
+  echo "${yellow}Commit:${reset}  $last_commit"
+  echo "${yellow}Path:${reset}    $path"
+  echo ""
+  echo "${yellow}Recent commits:${reset}"
+  git -C "$path" log --format="${green}%h${reset} %s" -5 2>/dev/null || echo "  (no commits)"
+}
+
+__create_worktree_local() {
+  local git_root="$1" worktree_path="$2" branch="$3"
+
+  # Check if branch is already checked out in another worktree
+  local checked_out_path
+  checked_out_path=$(git -C "$git_root" worktree list --porcelain | awk -v ref="refs/heads/$branch" '
+    /^worktree / { path = substr($0, 10) }
+    /^branch / { if (substr($0, 8) == ref) print path }
+  ')
+
+  if [[ -n "$checked_out_path" ]]; then
+    echo "" >&2
+    echo "Error: Branch '$branch' is already checked out at:" >&2
+    echo "  $checked_out_path" >&2
+    echo "Pick another name to create a new branch" >&2
+    return 2
+  fi
+
+  echo "" >&2
+  echo "Creating worktree for local branch '$branch'..." >&2
+  if git -C "$git_root" worktree add "$worktree_path" "$branch" >&2; then
+    echo "Worktree created at: $worktree_path" >&2
+    return 0
+  else
+    echo "Error: Failed to create worktree" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+}
+
+__create_worktree_new_branch() {
+  local git_root="$1" worktree_path="$2" new_branch="$3" start_ref="$4"
+
+  # Check if branch name already exists locally
+  if git -C "$git_root" show-ref --verify --quiet "refs/heads/$new_branch"; then
+    echo "" >&2
+    echo "Error: Local branch '$new_branch' already exists — pick another name" >&2
+    return 2
+  fi
+
+  echo "" >&2
+  echo "Creating worktree with branch '$new_branch' from '$start_ref'..." >&2
+  if git -C "$git_root" worktree add -b "$new_branch" "$worktree_path" "$start_ref" >&2; then
+    echo "Worktree created at: $worktree_path" >&2
+    return 0
+  else
+    echo "Error: Failed to create worktree" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+}
+
+# Add flow — chained via fzf become for seamless transitions
+# __add (entry) → __add_type (fzf) →become→ __add_refs (fzf) →become→ __add_finalize
+
+__add() {
+  clear
+  __add_type
+}
+
+__add_type() {
+  local escaped_script
+  escaped_script="$(printf '%q' "$SCRIPT_PATH")"
+
+  printf 'Local branch\nRemote branch' | fzf \
+    --prompt='-> ' \
+    --layout=reverse \
+    --border=rounded \
+    --border-label=' Worktree Manager ' \
+    --input-border=rounded \
+    --input-label=' Create Worktree From ' \
+    --info=inline \
+    --bind "enter:become(exec $escaped_script __add_refs {})" || true
+}
+
+__add_refs() {
+  local ref_type="$1"
+  local git_root
+  git_root=$(__get_git_root) || { echo "Error: Not in a git repository" >&2; return 1; }
+
+  # Fetch only for remote branches
+  if [[ "$ref_type" == "Remote branch" ]]; then
+    echo "Fetching remote refs..." >&2
+    git -C "$git_root" fetch --all --quiet 2>/dev/null
+  fi
+
+  # Get refs based on type
+  local refs
+  case "$ref_type" in
+    "Local branch")
+      # Collect branches checked out in worktrees
+      local wt_branches
+      wt_branches=$(git -C "$git_root" worktree list --porcelain | awk '
+        /^branch / { b = substr($0, 8); gsub("refs/heads/", "", b); print b }
+      ')
+
+      # Mark branches that are in use by a worktree
+      refs=$(git -C "$git_root" branch --format='%(refname:short)' | while IFS= read -r branch; do
+        if echo "$wt_branches" | grep -qxF "$branch"; then
+          printf '%s (in use)\n' "$branch"
+        else
+          printf '%s\n' "$branch"
+        fi
+      done)
+      ;;
+    "Remote branch")
+      refs=$(git -C "$git_root" branch -r --format='%(refname:short)' | grep -v HEAD | grep '/')
+      ;;
+  esac
+
+  if [[ -z "${refs:-}" ]]; then
+    echo "No ${ref_type}s found" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+
+  local escaped_script escaped_type
+  escaped_script="$(printf '%q' "$SCRIPT_PATH")"
+  escaped_type="$(printf '%q' "$ref_type")"
+
+  printf '%s' "$refs" | fzf \
+    --prompt='-> ' \
+    --layout=reverse \
+    --border=rounded \
+    --border-label=' Worktree Manager ' \
+    --input-border=rounded \
+    --input-label=" Create Worktree From ${ref_type} " \
+    --info=inline \
+    --preview="git -C '$git_root' log --oneline -10 {1} 2>/dev/null" \
+    --preview-window='right:60%' \
+    --bind "enter:become(exec $escaped_script __add_finalize $escaped_type {1})" || true
+}
+
+__add_finalize() {
+  local ref_type="$1" selected_ref="$2" error_header="${3:-}"
+
+  local git_root
+  git_root=$(__get_git_root) || { echo "Error: Not in a git repository" >&2; return 1; }
+
+  local worktrees_dir
+  worktrees_dir=$(__ensure_worktrees_dir "$git_root")
+
+  # Export state for downstream functions in the become chain
+  export __WT_REF_TYPE="$ref_type"
+  export __WT_SELECTED_REF="$selected_ref"
+  export __WT_GIT_ROOT="$git_root"
+  export __WT_WORKTREES_DIR="$worktrees_dir"
+
+  local suggested_name
+  suggested_name="${__WT_PREV_NAME:-$(__sanitize_branch_name "$selected_ref")}"
+  unset __WT_PREV_NAME
+
+  local escaped_script
+  escaped_script="$(printf '%q' "$SCRIPT_PATH")"
+
+  local header_args=()
+  if [[ -n "$error_header" ]]; then
+    header_args=(--header="$error_header" --header-first --color='header:red')
+  fi
+
+  echo "" | fzf --disabled --print-query --query="$suggested_name" \
+    --prompt='-> ' --layout=reverse --border=rounded \
+    --border-label=' Worktree Manager ' \
+    --input-border=rounded --input-label=' Worktree Name ' \
+    --footer='enter: confirm | esc: cancel' \
+    --color='footer:italic' \
+    --no-info --pointer=' ' \
+    "${header_args[@]}" \
+    --bind "enter:become($escaped_script __add_validate_name {q})" || true
+}
+
+__add_validate_name() {
+  local worktree_name="$1"
+
+  [[ -z "$worktree_name" ]] && return 0
+
+  local worktree_path="$__WT_WORKTREES_DIR/$worktree_name"
+
+  if [[ -d "$worktree_path" ]]; then
+    export __WT_PREV_NAME="$worktree_name"
+    exec "$SCRIPT_PATH" __add_finalize "$__WT_REF_TYPE" "$__WT_SELECTED_REF" "Worktree '$worktree_name' already exists — pick another name"
+  fi
+
+  exec "$SCRIPT_PATH" __add_branch "$worktree_name"
+}
+
+__add_branch() {
+  local worktree_name="$1" error_header="${2:-}"
+
+  [[ -z "$worktree_name" ]] && return 0
+
+  export __WT_WORKTREE_NAME="$worktree_name"
+
+  local suggested_branch
+  if [[ -n "${__WT_PREV_BRANCH:-}" ]]; then
+    suggested_branch="$__WT_PREV_BRANCH"
+    unset __WT_PREV_BRANCH
+  elif [[ "$__WT_REF_TYPE" == "Local branch" ]]; then
+    suggested_branch="$__WT_SELECTED_REF"
+  else
+    suggested_branch=$(__sanitize_branch_name "$__WT_SELECTED_REF")
+  fi
+
+  local escaped_script
+  escaped_script="$(printf '%q' "$SCRIPT_PATH")"
+
+  local header_args=()
+  if [[ -n "$error_header" ]]; then
+    header_args=(--header="$error_header" --header-first --color='header:red')
+  fi
+
+  echo "" | fzf --disabled --print-query --query="$suggested_branch" \
+    --prompt='-> ' --layout=reverse --border=rounded \
+    --border-label=' Worktree Manager ' \
+    --input-border=rounded --input-label=' Branch Name ' \
+    --footer='enter: confirm | esc: cancel' \
+    --color='footer:italic' \
+    --no-info --pointer=' ' \
+    "${header_args[@]}" \
+    --bind "enter:become($escaped_script __add_create {q})" || true
+}
+
+__add_create() {
+  local branch_name="$1"
+
+  [[ -z "$branch_name" ]] && return 0
+
+  local ref_type="$__WT_REF_TYPE"
+  local selected_ref="$__WT_SELECTED_REF"
+  local git_root="$__WT_GIT_ROOT"
+  local worktree_name="$__WT_WORKTREE_NAME"
+  local worktree_path="$__WT_WORKTREES_DIR/$worktree_name"
+
+  local rc=0
+  if [[ "$ref_type" == "Local branch" && "$branch_name" == "$selected_ref" ]]; then
+    __create_worktree_local "$git_root" "$worktree_path" "$selected_ref" || rc=$?
+  else
+    __create_worktree_new_branch "$git_root" "$worktree_path" "$branch_name" "$selected_ref" || rc=$?
+  fi
+
+  case $rc in
+    0) echo "$worktree_path" > "$WORKTREE_SIGNAL_FILE" ;;
+    2) # Branch conflict — retry with error header
+      export __WT_PREV_BRANCH="$branch_name"
+      exec "$SCRIPT_PATH" __add_branch "$worktree_name" "Branch '$branch_name' already exists — pick another name"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+__remove() {
+  clear
+
+  local path="$1" branch="${2:-}"
+
+  local git_root
+  git_root=$(__get_git_root) || { echo "Error: Not in a git repository" >&2; return 1; }
+
+  # Block removal of main worktree
+  if [[ "$path" == "$git_root" ]]; then
+    echo "" >&2
+    echo "Error: Cannot remove the main worktree" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+
+  # Block removal of the currently checked-out worktree
+  if [[ "$PWD" == "$path" || "$PWD" == "$path/"* ]]; then
+    echo "" >&2
+    echo "Error: Cannot remove the worktree you are currently in" >&2
+    echo "  Switch to another worktree first" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+
+  local name
+  name=$(basename "$path")
+
+  # Check for uncommitted changes
+  local changes
+  changes=$(git -C "$path" status --porcelain 2>/dev/null || true)
+
+  echo "" >&2
+  echo "Worktree to remove:" >&2
+  echo "  Name:   $name" >&2
+  echo "  Branch: $branch" >&2
+  echo "  Path:   $path" >&2
+
+  if [[ -n "$changes" ]]; then
+    echo "" >&2
+    echo "Pending changes:" >&2
+    echo "$changes" | head -20 >&2
+    echo "" >&2
+    read -p "Worktree has uncommitted changes! Remove anyway? (y/N): " confirm
+  else
+    echo "" >&2
+    read -p "Remove this worktree? (y/N): " confirm
+  fi
+
+  if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+    echo "Cancelled" >&2
+    return 0
+  fi
+
+  echo "" >&2
+  echo "Removing worktree..." >&2
+  if git -C "$git_root" worktree remove --force "$path" >&2; then
+    echo "Worktree '$name' removed successfully" >&2
+  else
+    echo "Error: Failed to remove worktree" >&2
+    read -rsn1 -p "Press any key to dismiss..." >&2
+    return 1
+  fi
+
+  # Clean up the -wt directory if it's now empty
+  local worktrees_dir
+  worktrees_dir=$(__get_worktrees_dir "$git_root")
+  if [[ -d "$worktrees_dir" ]] && [[ -z "$(ls -A "$worktrees_dir" 2>/dev/null)" ]]; then
+    rmdir "$worktrees_dir" 2>/dev/null && echo "Removed empty worktrees directory" >&2
+  fi
+}
+
+interactive_main() {
+  local git_root
+  git_root=$(__get_git_root) || { echo "Error: Not in a git repository" >&2; exit 1; }
+
+  command -v fzf >/dev/null || { echo "Error: fzf is not installed" >&2; exit 1; }
+
+  local escaped_script
+  escaped_script="$(printf '%q' "$SCRIPT_PATH")"
+
+  export WORKTREE_SIGNAL_FILE
+
+  local selected
+  selected="$(list_rows | fzf \
+    --layout=reverse \
+    --delimiter=$'\t' \
+    --with-nth=3 \
+    --prompt='-> ' \
+    --footer='enter: switch | ctrl-a: add | ctrl-d: remove' \
+    --border=rounded \
+    --border-label=' Worktree Manager ' \
+    --input-border=rounded \
+    --input-label=' Select Worktree ' \
+    --color='footer:italic' \
+    --preview="$escaped_script __preview {1}" \
+    --preview-window='right:50%:wrap' \
+    --bind="ctrl-a:execute($escaped_script __add)+reload($escaped_script __list)" \
+    --bind="ctrl-d:execute($escaped_script __remove {1} {2})+reload($escaped_script __list)" \
+    --info=inline)" || true
+
+  # Selection takes priority over signal file
+  if [[ -n "$selected" ]]; then
+    rm -f "$WORKTREE_SIGNAL_FILE"
+    local target_path
+    target_path="$(printf '%s' "$selected" | cut -f1)"
+    __output_cd "$target_path"
+    return
+  fi
+
+  # Fallback: check signal file from add/remove
+  if [[ -f "$WORKTREE_SIGNAL_FILE" ]]; then
+    local signal_path
+    signal_path=$(<"$WORKTREE_SIGNAL_FILE")
+    rm -f "$WORKTREE_SIGNAL_FILE"
+    if [[ -n "$signal_path" ]]; then
+      __output_cd "$signal_path"
+    fi
+  fi
+}
+
+print_help() {
+  cat <<'EOF'
+Worktree Manager - Git worktree management with fzf
+
+Usage:
+  wt            # interactive worktree manager
+  worktree -h   # show this help
+
+Keys:
+  enter    switch to selected worktree
+  ctrl-a   add a new worktree
+  ctrl-d   remove selected worktree
+
+Worktrees are created in: ../<repo-name>-wt/<name>
+
+The 'wt' shell function wraps this script to enable directory
+switching in your current shell session.
+EOF
+}
+
+case "${1-}" in
+  __list)           list_rows ;;
+  __preview)        __preview "${2-}" ;;
+  __remove)         __remove "${2-}" "${3-}" ;;
+  __add)            __add ;;
+  __add_type)       __add_type ;;
+  __add_refs)       __add_refs "${2-}" ;;
+  __add_finalize)   __add_finalize "${2-}" "${3-}" "${4-}" ;;
+  __add_validate_name) __add_validate_name "${2-}" ;;
+  __add_branch)     __add_branch "${2-}" "${3-}" ;;
+  __add_create)     __add_create "${2-}" ;;
+  -h|--help)        print_help ;;
+  "")               interactive_main ;;
+  *)                print_help >&2; exit 1 ;;
+esac
